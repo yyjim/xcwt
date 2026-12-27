@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""Prepare git worktrees of an iOS app, and build them with one shared compile cache.
+
+  xcwt init              Add xcwt to a repo. It is safe to run again
+  xcwt setup             Prepare the current worktree. It is safe to run again
+  xcwt build [ARGS...]   Build the app for a simulator. ARGS go to xcodebuild
+  xcwt clean             Delete the simulators and build data of removed worktrees
+
+See https://github.com/yyjim/xcwt.
+"""
+import argparse
+import contextlib
+import ctypes
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VERSION = "0.2.0"
+CONFIG_NAME = ".xcwt.json"
+XCODE_DATA = Path.home() / "Library/Developer/Xcode/DerivedData"
+SHARED_CACHE = XCODE_DATA / "CompilationCache.noindex"
+BUILD_LOCK = Path.home() / "Library/Caches/xcwt/build.lock"
+MISE_FILES = ("mise.local.toml", ".mise.local.toml")
+OTHER_BUILD_TIMEOUT = 15 * 60
+MIN_FREE_MEMORY = int(os.environ.get("XCWT_MIN_FREE_MEMORY", "35"))
+# Swift packages ignore the project settings, so the build command must pass these settings.
+CACHE_SETTINGS = [
+    "COMPILATION_CACHE_ENABLE_CACHING=YES",
+    "SWIFT_ENABLE_PREFIX_MAPPING=YES",
+    "SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES",
+    "CLANG_ENABLE_PREFIX_MAPPING=YES",
+    "CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES",
+]
+
+
+def say(message):
+    print(f"xcwt: {message}", file=sys.stderr, flush=True)
+
+
+def fail(message):
+    sys.exit(f"✗ xcwt: {message}")
+
+
+def run(*command, cwd=None, check=True):
+    result = subprocess.run(
+        [str(part) for part in command], cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL
+    )
+    if check and result.returncode != 0:
+        fail(f"{' '.join(map(str, command))}\n{(result.stderr or result.stdout).strip()}")
+    return result.stdout.strip()
+
+
+@contextlib.contextmanager
+def lock(path, wait_message):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say(wait_message)
+            fcntl.flock(file, fcntl.LOCK_EX)
+        yield
+
+
+def clone(source, target):
+    """Clone a folder with APFS copy-on-write. One call for the folder is much faster than `cp -cR`."""
+    partial = target.with_name(f"{target.name}.partial")
+    shutil.rmtree(partial, ignore_errors=True)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.clonefile(os.fsencode(source), os.fsencode(partial), 0) != 0:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    partial.rename(target)
+
+
+class Worktree:
+    def __init__(self, folder):
+        output = run("git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir",
+                     cwd=folder)
+        self.root, self.git_dir, self.common_dir = map(Path, output.splitlines())
+        self.main_root = self.common_dir.parent
+        self.is_linked = self.git_dir != self.common_dir
+        self.config = self.read_config()
+        self.container = self.config["container"]
+        self.derived_data = self.root / Path(self.container).parent / "DerivedData"
+        self.registry = self.common_dir / "xcwt/worktrees.json"
+
+    def read_config(self):
+        # A branch from before xcwt has no config, so it uses the config of the main clone.
+        for folder in (self.root, self.main_root):
+            path = folder / CONFIG_NAME
+            if path.is_file():
+                try:
+                    config = json.loads(path.read_text())
+                    return {**config, "container": config["container"], "scheme": config["scheme"]}
+                except (ValueError, KeyError) as error:
+                    fail(f"{path} is not correct: {error!r}. It needs \"container\" and \"scheme\".")
+        fail(f"{CONFIG_NAME} is missing in {self.root} and in {self.main_root}. Run: xcwt init")
+
+    @property
+    def name(self):
+        return Path(self.container).stem
+
+
+# Init. The files only start `xcwt setup`, so they almost never change.
+
+SETUP_SCRIPT = """#!/bin/sh
+# Prepares a git worktree. `xcwt init` wrote this file.
+cd "$(dirname "$0")/.." || exit 1
+[ -n "${CI:-}" ] && exit 0
+
+# Desktop apps and git GUIs do not read the shell profile, so Homebrew is often not on their PATH.
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+
+command -v xcwt >/dev/null && exec xcwt setup
+[ -d .git ] && exit 0
+echo '✗ xcwt is missing, so this worktree is not ready. Fix: brew tap yyjim/xcwt https://github.com/yyjim/xcwt && brew install yyjim/xcwt/xcwt' >&2
+exit 1
+"""
+HOOK_LINES = """# Git gives only zeros as the previous commit when it makes a worktree.
+case $1 in *[!0]*) ;; *) [ ! -x bin/setup-worktree ] || bin/setup-worktree || true ;; esac
+"""
+AGENT_HOOKS = {
+    ".claude/settings.json": '"$CLAUDE_PROJECT_DIR/bin/setup-worktree" 2>&1 || true',
+    ".codex/hooks.json": '"$(git rev-parse --show-toplevel)/bin/setup-worktree" 2>&1 || true',
+}
+NOT_LOCAL_FILES = re.compile(r"(^|/)(\.DS_Store|xcuserdata|[^/]*\.(log|xcuserstate|ipa|zip))$")
+
+
+def init(root, options):
+    def write(path, text, is_executable=False):
+        target = root / path
+        if target.is_file() and target.read_text() == text:
+            return
+        action = "changed" if target.is_file() else "added"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        if is_executable:
+            target.chmod(0o755)
+        say(f"✓ {path}: {action}")
+
+    script = root / "bin/setup-worktree"
+    if script.is_file() and "xcwt" not in script.read_text():
+        fail("bin/setup-worktree exists, and xcwt did not write it. Rename it, then run xcwt init again.")
+    list_files = ("git", "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard")
+    files = run(*list_files, "--cached", cwd=root).splitlines()
+    container = write_config(root, files, options, write)
+    write_include_file(root, run(*list_files, "--ignored", "--directory", cwd=root).splitlines(), write)
+    write_ignore_rules(root, container, write)
+
+    write("bin/setup-worktree", SETUP_SCRIPT, is_executable=True)
+    write_git_hook(root, write)
+    if not options.no_agent_hooks:
+        for path, command in AGENT_HOOKS.items():
+            write_agent_hook(root, path, command, write)
+
+    if any("ENABLE_USER_SCRIPT_SANDBOXING = YES" in (root / file).read_text(errors="replace")
+           for file in files if file.endswith("project.pbxproj") and (root / file).is_file()):
+        say("! ENABLE_USER_SCRIPT_SANDBOXING is YES. A build script that reads DerivedData, such as Crashlytics, can fail "
+            "in a worktree. If it does, set it to NO.")
+    say("Examine the changes with `git status` and `git diff`, then commit them. A new worktree needs them in its commit.")
+
+
+def write_config(root, files, options, write):
+    path = root / CONFIG_NAME
+    config = json.loads(path.read_text()) if path.is_file() else {}
+    container = options.container or config.get("container") or find_container(files)
+    if not (root / container).is_dir():
+        fail(f"{container} does not exist in {root}.")
+    scheme = options.scheme or config.get("scheme") or find_scheme(files, container)
+    config = {**config, "container": container, "scheme": scheme}
+    write(CONFIG_NAME, json.dumps(config, indent=2, ensure_ascii=False) + "\n")
+    return container
+
+
+def choose(kind, option, choices, preferred):
+    choices = sorted(set(choices))
+    if len(choices) == 1:
+        return choices[0]
+    if preferred in choices:
+        return preferred
+    found = f"Found: {', '.join(choices)}." if choices else "Found none."
+    fail(f"Can't select the {kind}. {found} Run: xcwt init {option} <{kind}>")
+
+
+def find_container(files):
+    def folders(suffix):
+        found = {file[:file.index(f"{suffix}/") + len(suffix)] for file in files if f"{suffix}/" in file}
+        return [folder for folder in found if not re.search(r"\.xcodeproj/|(^|/)Pods/|(^|/)\.build/", folder)]
+    return choose("container", "--container", folders(".xcworkspace") or folders(".xcodeproj"), None)
+
+
+def find_scheme(files, container):
+    schemes = [Path(file).stem for file in files
+               if file.endswith(".xcscheme") and "/xcshareddata/xcschemes/" in file and "Pods/" not in file]
+    return choose("scheme", "--scheme", schemes, Path(container).stem)
+
+
+def write_include_file(root, ignored, write):
+    if (root / ".worktreeinclude").is_file():
+        return
+    names = [name for name in ignored if not name.endswith("/") and not NOT_LOCAL_FILES.search(name)]
+    lines = ["# Ignored files that each new worktree gets. Remove the # of each file that the app needs."]
+    write(".worktreeinclude", "\n".join(lines + [f"# {name}" for name in names]) + "\n")
+    if names:
+        say(f"! .worktreeinclude lists {len(names)} ignored file(s). Remove the # of each file that a worktree needs.")
+
+
+def write_ignore_rules(root, container, write):
+    examples = {
+        "DerivedData/": f"{Path(container).parent}/DerivedData/file", "xcuserdata/": f"{container}/xcuserdata/file",
+        ".claude/worktrees/": ".claude/worktrees/file",
+    }
+    missing = [rule for rule, example in examples.items() if not run("git", "check-ignore", example, cwd=root, check=False)]
+    if missing:
+        path = root / ".gitignore"
+        text = path.read_text() if path.is_file() else ""
+        write(".gitignore", text + ("\n" if text and not text.endswith("\n") else "") + "\n".join(missing) + "\n")
+
+
+def write_git_hook(root, write):
+    configured = run("git", "config", "core.hooksPath", cwd=root, check=False)
+    folder = Path(configured or (".husky" if (root / ".husky").is_dir() else ".githooks"))
+    if folder.is_absolute() and root in folder.parents:
+        folder = folder.relative_to(root)
+    if folder.is_absolute():
+        say(f"! core.hooksPath is {folder}, outside the repo. Only agent sessions and `xcwt build` will prepare a worktree.")
+        return
+    if folder == Path(".husky/_"):
+        say("! A new worktree does not have .husky/_, so git runs no hook there. Remove the husky package, then run: "
+            "git config core.hooksPath .husky")
+        folder = Path(".husky")
+    path = folder / "post-checkout"
+    text = (root / path).read_text() if (root / path).is_file() else "#!/bin/sh\n"
+    if "bin/setup-worktree" not in text:
+        write(path, text + ("" if text.endswith("\n") else "\n") + HOOK_LINES, is_executable=True)
+    if configured:
+        return
+    old_hooks = Path(run("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=root)) / "hooks"
+    active = [hook.name for hook in old_hooks.glob("*") if hook.suffix != ".sample"]
+    if active:
+        say(f"! .git/hooks has active hooks ({', '.join(sorted(active))}). Move them to {folder}, then run: "
+            f"git config core.hooksPath {folder}")
+        return
+    run("git", "config", "--local", "core.hooksPath", folder, cwd=root)
+    say(f"✓ core.hooksPath: {folder}. Each person must run this one time in each clone: git config core.hooksPath {folder}")
+
+
+def write_agent_hook(root, path, command, write):
+    target = root / path
+    text = target.read_text() if target.is_file() else "{}"
+    if "bin/setup-worktree" in text:
+        return
+    try:
+        settings = json.loads(text)
+        entries = settings.setdefault("hooks", {}).setdefault("SessionStart", [])
+        entries.append({"matcher": "startup", "hooks": [{"type": "command", "command": command, "timeout": 60}]})
+    except (ValueError, AttributeError) as error:
+        say(f"! Can't change {path} ({error}). Add this SessionStart command: {command}")
+        return
+    write(path, json.dumps(settings, indent=2, ensure_ascii=False) + "\n")
+
+
+# Setup steps. Each step returns a short text if it changed something.
+
+def repair_hooks_path(tree):
+    """`claude --worktree` makes core.hooksPath absolute, so each worktree runs the hooks of the main clone."""
+    configured = Path(run("git", "config", "--local", "core.hooksPath", cwd=tree.root, check=False))
+    if not configured.is_absolute() or tree.main_root not in configured.parents:
+        return None
+    relative = configured.relative_to(tree.main_root)
+    if not run("git", "ls-files", "--", relative, cwd=tree.root):
+        return None
+    run("git", "config", "--local", "core.hooksPath", relative, cwd=tree.root)
+    return "git hooks path"
+
+
+def copy_local_files(tree):
+    if not (tree.main_root / ".worktreeinclude").is_file():
+        return None
+    worktrunk = shutil.which("wt")
+    if not worktrunk:
+        fail("Worktrunk is missing. Install it: brew install worktrunk")
+    # Without --require-include, Worktrunk copies all ignored files, with the full DerivedData.
+    output = run(worktrunk, "step", "copy-ignored", "--require-include", "--format", "json", cwd=tree.root)
+    return "local files" if json.loads(output or "{}").get("files") else None
+
+
+def trust_mise_files(tree):
+    """mise stops each command in a folder with a config that is not trusted."""
+    if not shutil.which("mise"):
+        return None
+    trusted = []
+    for name in MISE_FILES:
+        original, copy = tree.main_root / name, tree.root / name
+        if not (original.is_file() and copy.is_file() and original.read_bytes() == copy.read_bytes()):
+            continue
+        if is_mise_trusted(tree.main_root) and not is_mise_trusted(tree.root):
+            run("mise", "trust", copy, cwd=tree.root)
+            trusted.append(name)
+    return "mise trust" if trusted else None
+
+
+def is_mise_trusted(folder):
+    states = run("mise", "trust", "--show", cwd=folder, check=False).splitlines()
+    return any(
+        Path(path).expanduser() == folder and state == "trusted"
+        for path, _, state in (line.rpartition(": ") for line in states)
+    )
+
+
+def keep_derived_data_inside(tree):
+    """Removal of the worktree then also deletes the build data. Xcode reads this only from the user settings."""
+    container = tree.root / tree.container
+    workspace = container if container.suffix == ".xcworkspace" else container / "project.xcworkspace"
+    path = workspace / "xcuserdata" / f"{getpass.getuser()}.xcuserdatad" / "WorkspaceSettings.xcsettings"
+    settings = plistlib.loads(path.read_bytes()) if path.exists() else {}
+    wanted = {
+        "BuildLocationStyle": "UseAppPreferences",
+        "DerivedDataCustomLocation": tree.derived_data.name,
+        "DerivedDataLocationStyle": "WorkspaceRelativePath",
+    }
+    if wanted.items() <= settings.items():
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(plistlib.dumps({**settings, **wanted}))
+    return "DerivedData location"
+
+
+def share_compile_cache(tree):
+    link = tree.derived_data / SHARED_CACHE.name
+    if link.is_symlink():
+        return None
+    if link.exists():
+        shutil.rmtree(link)
+    SHARED_CACHE.mkdir(parents=True, exist_ok=True)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(SHARED_CACHE)
+    return "compile cache"
+
+
+def package_sources(tree):
+    main_data = tree.main_root / Path(tree.container).parent / "DerivedData"
+    candidates = [main_data, *main_data.glob("*"), *main_data.glob("*/DerivedData")]
+    for folder in XCODE_DATA.glob(f"{tree.name}-*"):
+        workspace = workspace_of(folder)
+        if workspace is None or tree.main_root in workspace.parents:
+            candidates.append(folder)
+    states = [folder / "SourcePackages/workspace-state.json" for folder in candidates]
+    return sorted((state for state in states if state.is_file()), key=lambda state: state.stat().st_mtime, reverse=True)
+
+
+def clone_packages(tree):
+    target = tree.derived_data / tree.name / "SourcePackages"
+    if target.exists():
+        return None
+    for state in package_sources(tree):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            clone(state.parent, target)
+        except OSError as error:
+            say(f"Can't clone {state.parent} ({error}). Xcode will download the packages.")
+            return None
+        use_own_artifacts(target)
+        return "Swift packages"
+    return None
+
+
+def use_own_artifacts(packages):
+    """The state file has absolute paths, which point to the packages of the other folder after a clone."""
+    path = packages / "workspace-state.json"
+    state = json.loads(path.read_text())
+    for artifact in state.get("object", {}).get("artifacts", []):
+        _, separator, rest = artifact.get("path", "").partition("/SourcePackages/")
+        if separator:
+            artifact["path"] = str(packages / rest)
+    path.write_text(json.dumps(state, indent=2))
+
+
+SETUP_STEPS = [
+    repair_hooks_path, copy_local_files, trust_mise_files, keep_derived_data_inside, share_compile_cache,
+    clone_packages,
+]
+
+
+def set_up(tree):
+    if not tree.is_linked:
+        repair_hooks_path(tree)
+        return
+    started = time.monotonic()
+    with lock(tree.git_dir / "xcwt.lock", "Another setup of this worktree is active. This setup waits."):
+        changes = [change for change in (step(tree) for step in SETUP_STEPS) if change]
+    register_worktrees(tree)
+    clean(tree)
+    if changes:
+        say(f"✓ The worktree is ready ({time.monotonic() - started:.1f}s): {', '.join(changes)}.")
+
+
+# Cleanup. Git has no hook for a removed worktree, so xcwt remembers the paths and examines them later.
+
+def read_registry(tree):
+    try:
+        return json.loads(tree.registry.read_text())
+    except (FileNotFoundError, ValueError):
+        return []
+
+
+def update_registry(tree, change):
+    with lock(tree.registry.with_name("registry.lock"), "Another xcwt command is active. This command waits."):
+        paths = change(set(read_registry(tree)))
+        partial = tree.registry.with_suffix(".partial")
+        partial.write_text(json.dumps(sorted(paths), indent=2))
+        partial.replace(tree.registry)
+
+
+def register_worktrees(tree):
+    lines = run("git", "worktree", "list", "--porcelain", cwd=tree.root).splitlines()
+    listed = {line.partition(" ")[2] for line in lines if line.startswith("worktree ")} - {str(tree.main_root)}
+    current = {path for path in listed if Path(path).exists()}
+    if not current <= set(read_registry(tree)):
+        update_registry(tree, lambda paths: paths | current)
+
+
+def workspace_of(derived_data):
+    try:
+        return Path(plistlib.loads((derived_data / "info.plist").read_bytes())["WorkspacePath"])
+    except (OSError, KeyError, plistlib.InvalidFileException):
+        return None
+
+
+def simulator_prefix(pattern, root):
+    return pattern.replace("{name}", root.name).replace("{hash}", hashlib.sha256(str(root).encode()).hexdigest()[:4])
+
+
+def delete_simulators(tree, roots):
+    pattern = tree.config.get("simulators")
+    if not pattern:
+        return 0
+    if "{hash}" not in pattern:
+        fail(f"\"simulators\" in {CONFIG_NAME} needs {{hash}}. Without it, xcwt can delete the simulators of another worktree.")
+    prefixes = tuple(simulator_prefix(pattern, root) for root in roots)
+    devices = json.loads(run("xcrun", "simctl", "list", "devices", "-j"))["devices"]
+    deleted = 0
+    for device in (device for runtime in devices.values() for device in runtime):
+        if device["name"].startswith(prefixes):
+            run("xcrun", "simctl", "shutdown", device["udid"], check=False)
+            run("xcrun", "simctl", "delete", device["udid"])
+            deleted += 1
+    return deleted
+
+
+def delete_xcode_data(roots):
+    deleted = 0
+    for folder in XCODE_DATA.glob("*-*"):
+        workspace = workspace_of(folder)
+        if workspace and any(root in workspace.parents for root in roots):
+            shutil.rmtree(folder)
+            deleted += 1
+    return deleted
+
+
+def clean(tree):
+    removed = [Path(path) for path in read_registry(tree) if not Path(path).exists()]
+    if not removed:
+        return False
+    simulators, folders = delete_simulators(tree, removed), delete_xcode_data(removed)
+    update_registry(tree, lambda paths: paths - {str(path) for path in removed})
+    say(f"✓ Cleaned {len(removed)} removed worktree(s): {simulators} simulator(s), {folders} Xcode data folder(s).")
+    return True
+
+
+# Build
+
+def check_memory():
+    free = int(re.search(r"free percentage: (\d+)%", run("memory_pressure", "-Q")).group(1))
+    if free < MIN_FREE_MEMORY:
+        fail(f"Free memory is {free}%. A build needs {MIN_FREE_MEMORY}%. Close other apps or simulators.")
+
+
+def wait_for_other_builds():
+    """Scripts and other agent sessions also build. Two builds can use all the memory of the Mac."""
+    deadline = time.monotonic() + OTHER_BUILD_TIMEOUT
+    is_waiting = False
+    while other := run("pgrep", "-x", "xcodebuild", check=False):
+        if time.monotonic() > deadline:
+            fail(f"A different xcodebuild (process {other.split()[0]}) did not stop in {OTHER_BUILD_TIMEOUT // 60} minutes.")
+        if not is_waiting:
+            say("A different xcodebuild is active. This build waits.")
+            is_waiting = True
+        time.sleep(2)
+
+
+def root_mappings(root):
+    """Xcode builds the packages in the folder of the container and does not map it, so each worktree would miss."""
+    value = f"{root}=/^root".replace(" ", "\\ ")
+    return [f"{language}_OTHER_PREFIX_MAPPINGS={value}" for language in ("SWIFT", "CLANG")]
+
+
+def build(tree, extra):
+    container = tree.root / tree.container
+    command = [
+        "xcodebuild", "build",
+        "-workspace" if container.suffix == ".xcworkspace" else "-project", tree.container,
+        "-scheme", tree.config["scheme"],
+        "-configuration", "Debug",
+        "-destination", "generic/platform=iOS Simulator",
+        "-jobs", str(max(2, os.cpu_count() // 2)),
+        "-onlyUsePackageVersionsFromResolvedFile",
+        "-skipMacroValidation", "-skipPackagePluginValidation",
+        "ARCHS=arm64", "COMPILER_INDEX_STORE_ENABLE=NO", "COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES",
+        *CACHE_SETTINGS, *root_mappings(tree.root), *extra,
+    ]
+    log = tree.derived_data / "xcwt-build.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with lock(BUILD_LOCK, "Another xcwt build is active. This build waits."):
+        wait_for_other_builds()
+        check_memory()
+        say(f"Build: log in {log}")
+        started = time.monotonic()
+        with log.open("w") as output:
+            status = subprocess.run(command, cwd=tree.root, stdout=output, stderr=subprocess.STDOUT).returncode
+    lines = log.read_text(errors="replace").splitlines()
+    if status != 0:
+        errors = list(dict.fromkeys(line[:300] for line in lines if re.search(r"(^|\s)error:", line)))
+        fail("The build failed.\n" + "\n".join(errors[:20] or lines[-20:]))
+    cache = next((line.partition("note: ")[2] for line in reversed(lines) if "cacheable tasks" in line), "no cache data")
+    say(f"✓ Build: {time.monotonic() - started:.0f}s, cache: {cache}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("-C", dest="folder", default=".", help="the worktree folder (default: the current folder)")
+    parser.add_argument("--container", help="init: the .xcworkspace or .xcodeproj that you open in Xcode")
+    parser.add_argument("--scheme", help="init: the scheme of the app")
+    parser.add_argument("--no-agent-hooks", action="store_true", help="init: do not change the Claude and Codex hooks")
+    parser.add_argument("command", choices=["init", "setup", "build", "clean"])
+    arguments, extra = parser.parse_known_args()
+    if extra and arguments.command != "build":
+        parser.error(f"unknown arguments: {' '.join(extra)}")
+
+    # Git sets these for its hooks. They select the wrong repo for the commands that xcwt runs.
+    for name in [name for name in os.environ if name.startswith("GIT_") and name != "GIT_SSH_COMMAND"]:
+        del os.environ[name]
+
+    if arguments.command == "init":
+        init(Path(run("git", "rev-parse", "--show-toplevel", cwd=arguments.folder)), arguments)
+        return
+    tree = Worktree(arguments.folder)
+    if arguments.command == "clean":
+        clean(tree) or say("There is nothing to clean.")
+        return
+    set_up(tree)
+    if arguments.command == "build":
+        build(tree, extra)
+
+
+if __name__ == "__main__":
+    main()
