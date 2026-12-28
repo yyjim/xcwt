@@ -13,7 +13,7 @@ brew tap yyjim/xcwt https://github.com/yyjim/xcwt
 brew install yyjim/xcwt/xcwt
 ```
 
-You need Xcode 27 or later.
+You need Xcode 27 or later. `xcwt` always uses the Python of Xcode (`/usr/bin/python3`), so the Python version of a project has no effect.
 
 ## Add it to an app
 

@@ -94,6 +94,12 @@ class XcwtTest(unittest.TestCase):
         artifact = {"path": "/old/place/SourcePackages/artifacts/Kit/Kit.xcframework"}
         (packages / "workspace-state.json").write_text(json.dumps({"object": {"artifacts": [artifact]}}))
 
+    def test_ignores_the_python_of_the_project(self):
+        python = self.home / "tools/python3"
+        python.write_text("#!/bin/sh\nexit 1\n")
+        python.chmod(0o755)
+        self.set_up(self.add_worktree(), PYTHONHOME="/nowhere", PYTHONPATH="/nowhere")
+
     def test_copies_only_the_included_files(self):
         tree = self.add_worktree()
         self.set_up(tree)
