@@ -4,7 +4,7 @@
 
 A new worktree has no ignored files, no Swift packages, and no build data, so Xcode compiles everything again. `xcwt` corrects this in a few seconds, for people and for coding agents. When you remove the worktree, its build data goes with it.
 
-`xcwt` does only the Xcode work. [Worktrunk](https://worktrunk.dev) copies the ignored files.
+`xcwt` does only the setup and the build. Use git, your agent, or [Worktrunk](https://worktrunk.dev) to make, list, and remove the worktrees. Homebrew installs Worktrunk with `xcwt`.
 
 ## Install
 
@@ -60,7 +60,7 @@ git worktree remove ../App-timer              # also deletes the build data
 
 | Step | Reason |
 |---|---|
-| Copies the files in `.worktreeinclude` from the main clone | Git does not copy ignored files. |
+| Copies the ignored files that `.worktreeinclude` names from the main clone | Git does not copy ignored files. |
 | Trusts the copied `mise.local.toml`, if the main clone trusts it | `mise` stops each command in a folder with a config that is not trusted. |
 | Puts `DerivedData` inside the worktree | Removal of the worktree also deletes the build data. |
 | Links the compile cache to the default Xcode cache | All worktrees share one cache. |
@@ -113,6 +113,7 @@ A branch without `.xcwt.json` uses the file of the main clone. To prepare a work
 
 - `xcwt build` builds only for the iOS Simulator, on Apple silicon.
 - The shared cache has no size limit. It is in `~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex`, and it stays when you remove a worktree.
+- `.worktreeinclude` uses the pattern rules of `.gitignore`. `xcwt` searches in an ignored folder only if a pattern starts with the path of that folder, for example `secrets/dev.json`. This keeps the setup fast when `DerivedData` is large.
 - `xcwt` can clean only a worktree that it saw before the removal. It records all worktrees of the repo at each setup.
 - If `ENABLE_USER_SCRIPT_SANDBOXING` is `YES`, a build script that reads `DerivedData`, such as Crashlytics, can fail in a worktree.
 
@@ -122,7 +123,7 @@ A branch without `.xcwt.json` uses the file of the main clone. To prepare a work
 python3 -m unittest discover -s test
 ```
 
-The tests need `wt` on the `PATH`. They use a temporary home folder and fake Xcode tools.
+The tests use a temporary home folder and fake Xcode tools.
 
 To release a version:
 

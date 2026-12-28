@@ -21,10 +21,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 CONFIG_NAME = ".xcwt.json"
 XCODE_DATA = Path.home() / "Library/Developer/Xcode/DerivedData"
 SHARED_CACHE = XCODE_DATA / "CompilationCache.noindex"
@@ -71,15 +72,26 @@ def lock(path, wait_message):
         yield
 
 
+CLONE_NOFOLLOW = 1
+
+
 def clone(source, target):
-    """Clone a folder with APFS copy-on-write. One call for the folder is much faster than `cp -cR`."""
+    """Clone a file or a folder with APFS copy-on-write. One call for a folder is much faster than `cp -cR`."""
     partial = target.with_name(f"{target.name}.partial")
-    shutil.rmtree(partial, ignore_errors=True)
+    remove(partial)
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.clonefile(os.fsencode(source), os.fsencode(partial), 0) != 0:
-        shutil.rmtree(partial, ignore_errors=True)
-        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    if libc.clonefile(os.fsencode(source), os.fsencode(partial), CLONE_NOFOLLOW) != 0:
+        error = ctypes.get_errno()
+        remove(partial)
+        raise OSError(error, os.strerror(error))
     partial.rename(target)
+
+
+def remove(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif path.exists() or path.is_symlink():
+        path.unlink()
 
 
 class Worktree:
@@ -285,14 +297,51 @@ def repair_hooks_path(tree):
 
 
 def copy_local_files(tree):
-    if not (tree.main_root / ".worktreeinclude").is_file():
+    include = tree.main_root / ".worktreeinclude"
+    if not include.is_file():
         return None
-    worktrunk = shutil.which("wt")
-    if not worktrunk:
-        fail("Worktrunk is missing. Install it: brew install worktrunk")
-    # Without --require-include, Worktrunk copies all ignored files, with the full DerivedData.
-    output = run(worktrunk, "step", "copy-ignored", "--require-include", "--format", "json", cwd=tree.root)
-    return "local files" if json.loads(output or "{}").get("files") else None
+    copied = [path for path in find_local_files(tree.main_root, include) if copy_item(tree.main_root / path, tree.root / path)]
+    return "local files" if copied else None
+
+
+def find_local_files(root, include):
+    """Git reports an ignored folder as one entry. A search in DerivedData takes seconds, so only a pattern opens a folder."""
+    ignored = run("git", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", cwd=root)
+    patterns = [line.strip().lstrip("!/") for line in include.read_text().splitlines()]
+    entries = []
+    for entry in filter(None, ignored.split("\0")):
+        entries.append(entry)
+        if entry.endswith("/") and any(pattern.startswith(entry) and pattern != entry for pattern in patterns):
+            entries += [str(path.relative_to(root)) for path in (root / entry).rglob("*") if path.is_symlink() or path.is_file()]
+    return [entry.rstrip("/") for entry in match_patterns(include, entries)]
+
+
+def match_patterns(include, entries):
+    """An empty repo with the patterns as its .gitignore gives the exact pattern rules of git."""
+    with tempfile.TemporaryDirectory() as folder:
+        run("git", "init", "-q", "--template=", folder)
+        shutil.copyfile(include, Path(folder) / ".gitignore")
+        result = subprocess.run(
+            ["git", "-c", "core.excludesFile=/dev/null", "check-ignore", "--no-index", "-z", "--stdin"],
+            cwd=folder, input="\0".join(entries), capture_output=True, text=True,
+        )
+    if result.returncode > 1:
+        fail(f"git can't read {include}.\n{result.stderr.strip()}")
+    return [entry for entry in result.stdout.split("\0") if entry]
+
+
+def copy_item(source, target):
+    if target.exists() or target.is_symlink():
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        clone(source, target)
+    except OSError:
+        if source.is_dir() and not source.is_symlink():
+            shutil.copytree(source, target, symlinks=True)
+        else:
+            shutil.copy2(source, target, follow_symlinks=False)
+    return True
 
 
 def trust_mise_files(tree):
@@ -366,7 +415,7 @@ def clone_packages(tree):
     for state in package_sources(tree):
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            clone(state.parent, target)
+            clone(state.parent.resolve(), target)
         except OSError as error:
             say(f"Can't clone {state.parent} ({error}). Xcode will download the packages.")
             return None

@@ -113,6 +113,51 @@ class XcwtTest(unittest.TestCase):
         self.assertFalse((tree / "Local.xcconfig").exists())
         self.assertFalse((tree / "DerivedData/big.bin").exists())
 
+    def include(self, patterns, ignored, **files):
+        self.write(".gitignore", f"DerivedData/\nxcuserdata/\n{ignored}")
+        self.write(".worktreeinclude", patterns)
+        self.commit("patterns")
+        for path, text in files.pop("files").items():
+            self.write(path, text)
+        tree = self.add_worktree()
+        self.set_up(tree)
+        return tree
+
+    def test_uses_the_pattern_rules_of_git(self):
+        tree = self.include("*.local\n!skip.local\n# note.local\nüber.txt\n/top.txt\n", "*.local\nüber.txt\ntop.txt\n", files={
+            "a.local": "a", "deep/b.local": "b", "skip.local": "s", "über.txt": "u", "top.txt": "t", "deep/top.txt": "t"})
+        found = {path for path in ("a.local", "deep/b.local", "skip.local", "über.txt", "top.txt", "deep/top.txt")
+                 if (tree / path).exists()}
+        self.assertEqual(found, {"a.local", "deep/b.local", "über.txt", "top.txt"})
+
+    def test_copies_an_included_folder_and_one_file_of_an_ignored_folder(self):
+        tree = self.include("tools/\nsecrets/dev/key.json\n", "tools/\nsecrets/\n", files={
+            "tools/a/run": "a", "secrets/dev/key.json": "k", "secrets/prod.json": "p"})
+        self.assertEqual((tree / "tools/a/run").read_text(), "a")
+        self.assertEqual((tree / "secrets/dev/key.json").read_text(), "k")
+        self.assertFalse((tree / "secrets/prod.json").exists())
+
+    def test_does_not_search_in_an_ignored_folder_that_no_pattern_names(self):
+        tree = self.include("*.local\n", "*.local\n", files={"DerivedData/x.local": "x"})
+        self.assertFalse((tree / "DerivedData/x.local").exists())
+
+    def test_copies_no_file_that_git_does_not_ignore(self):
+        tree = self.include("draft.txt\n", "", files={"draft.txt": "mine"})
+        self.assertFalse((tree / "draft.txt").exists())
+
+    def test_keeps_a_file_that_the_worktree_already_has(self):
+        tree = self.add_worktree()
+        (tree / "Local.xcconfig").write_text("other")
+        self.set_up(tree)
+        self.assertEqual((tree / "Local.xcconfig").read_text(), "other")
+
+    def test_copies_a_link_as_a_link(self):
+        (self.main / "Local.xcconfig").unlink()
+        (self.main / "Local.xcconfig").symlink_to("/nowhere/shared.xcconfig")
+        tree = self.add_worktree()
+        self.set_up(tree)
+        self.assertEqual(os.readlink(tree / "Local.xcconfig"), "/nowhere/shared.xcconfig")
+
     def test_keeps_derived_data_in_the_worktree_and_the_other_user_settings(self):
         tree = self.add_worktree()
         path = tree / "Demo.xcodeproj/project.xcworkspace/xcuserdata/tester.xcuserdatad/WorkspaceSettings.xcsettings"
